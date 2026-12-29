@@ -1,0 +1,106 @@
+name: MuseScore 4.7.7 Score Convert Worker
+
+on:
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: "Opaque musescore_convert_jobs UUID"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  convert:
+    name: Convert .mscz -> Stamped SVG/MIDI/positions + PDF Bundle
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      MUSESCORE_VERSION: "4.7.7"
+      MUSESCORE_APPIMAGE_URL: "https://github.com/musescore/MuseScore/releases/download/v4.7.7/MuseScore-Studio-4.7.7.261109195-x86_64.AppImage"
+      MUSESCORE_APPIMAGE_SHA256: "8597105814359676483807ce4c4051eaf439bd723ebccaa9160632f56c05a02d"
+    steps:
+      - name: Checkout stateless worker
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Setup Deno v2
+        uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed # v2.0.5
+        with:
+          deno-version: v2.x
+
+      - name: Install headless Qt/XCB, xvfb, and fontconfig dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            xvfb unzip zip fontconfig \
+            libdbus-1-3 libdrm2 libegl1 libgbm1 libgl1 libgl1-mesa-dri \
+            libgles2 libglu1-mesa libodbc2 libopengl0 libpulse0 libsndfile1 \
+            libvulkan1 libxcomposite1 libxcursor1 libxi6 libxkbcommon0 \
+            libxkbcommon-x11-0 libxrandr2 libxrender1 libxtst6 \
+            libxcb-cursor0 libxcb-glx0 libxcb-icccm4 libxcb-image0 \
+            libxcb-keysyms1 libxcb-randr0 libxcb-render-util0 libxcb-shape0 \
+            libxcb-shm0 libxcb-xfixes0 libxcb-xinerama0 libxcb-xkb1 libnss3
+          sudo apt-get install -y -qq --no-install-recommends libasound2t64 || sudo apt-get install -y -qq --no-install-recommends libasound2
+          sudo apt-get install -y -qq --no-install-recommends libcups2t64 || sudo apt-get install -y -qq --no-install-recommends libcups2
+
+      - name: Cache extracted MuseScore Studio 4.7.7 AppImage
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: /tmp/mscore-extracted
+          key: musescore-studio-${{ runner.os }}-${{ env.MUSESCORE_VERSION }}-${{ env.MUSESCORE_APPIMAGE_SHA256 }}
+
+      - name: Download, SHA-256 verify & extract MuseScore Studio AppImage
+        run: |
+          STAMP_FILE="/tmp/mscore-extracted/.verified_${MUSESCORE_APPIMAGE_SHA256}"
+          if [ ! -f "$STAMP_FILE" ] || [ ! -x "/tmp/mscore-extracted/squashfs-root/AppRun" ] || ! sha256sum -c "/tmp/mscore-extracted/.appimage_binaries.sha256" >/dev/null 2>&1; then
+            rm -rf /tmp/mscore-extracted /tmp/musescore.AppImage
+            curl -fsSL "$MUSESCORE_APPIMAGE_URL" -o /tmp/musescore.AppImage
+            echo "${MUSESCORE_APPIMAGE_SHA256}  /tmp/musescore.AppImage" | sha256sum -c -
+            chmod +x /tmp/musescore.AppImage
+            mkdir -p /tmp/mscore-extracted
+            (cd /tmp/mscore-extracted && /tmp/musescore.AppImage --appimage-extract >/dev/null)
+            rm -f /tmp/musescore.AppImage
+            sha256sum /tmp/mscore-extracted/squashfs-root/AppRun /tmp/mscore-extracted/squashfs-root/bin/mscore* > /tmp/mscore-extracted/.appimage_binaries.sha256
+            touch "$STAMP_FILE"
+          fi
+
+      - name: Run stateless conversion job
+        env:
+          JOB_ID: ${{ inputs.job_id }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          WORKER_PROXY_URL: ${{ secrets.WORKER_PROXY_URL }}
+          GDRIVE_WORKER_SECRET: ${{ secrets.GDRIVE_WORKER_SECRET }}
+          MSCORE_BIN: "/tmp/mscore-extracted/squashfs-root/AppRun"
+          TMPDIR: "/tmp"
+          XDG_RUNTIME_DIR: "/tmp"
+          LIBGL_ALWAYS_SOFTWARE: "1"
+          QT_XCB_GL_INTEGRATION: "none"
+        run: |
+          chmod +x /tmp/mscore-extracted/squashfs-root/AppRun /tmp/mscore-extracted/squashfs-root/bin/* 2>/dev/null || true
+          PROXY_HOST="${WORKER_PROXY_URL#https://}"
+          PROXY_HOST="${PROXY_HOST%%/*}"
+          deno run \
+            --allow-env=JOB_ID,GITHUB_RUN_ID,GITHUB_ACTIONS,WORKER_PROXY_URL,GDRIVE_WORKER_SECRET,MSCORE_BIN,HOME,PATH,USER,LANG,DISPLAY,TMPDIR,XDG_RUNTIME_DIR,LIBGL_ALWAYS_SOFTWARE,QT_XCB_GL_INTEGRATION \
+            --allow-net="www.googleapis.com,upload.googleapis.com,${PROXY_HOST}" \
+            --allow-read="/tmp,${HOME}/.local/share/fonts,scripts" \
+            --allow-write="/tmp,${HOME}/.local/share/fonts" \
+            --allow-run=xvfb-run,fc-cache,unzip,zip,/tmp/mscore-extracted/squashfs-root/AppRun \
+            scripts/convert_job.ts
+
+      - name: Report sanitized failure if workflow aborted early
+        if: failure()
+        env:
+          JOB_ID: ${{ inputs.job_id }}
+          WORKER_PROXY_URL: ${{ secrets.WORKER_PROXY_URL }}
+          GDRIVE_WORKER_SECRET: ${{ secrets.GDRIVE_WORKER_SECRET }}
+        run: |
+          if [ -n "$JOB_ID" ] && [ -n "$WORKER_PROXY_URL" ] && [ -n "$GDRIVE_WORKER_SECRET" ]; then
+            BODY="$(deno eval 'console.log(JSON.stringify({ job_id: Deno.env.get("JOB_ID"), success: false, error_message: "CONVERSION_WORKFLOW_FAILED" }))')"
+            curl -sS -m 15 -X POST "${WORKER_PROXY_URL%/}/api/worker/complete" \
+              -H "Content-Type: application/json" \
+              -H "X-Worker-Secret: ${GDRIVE_WORKER_SECRET}" \
+              -d "$BODY" >/dev/null || true
+          fi
