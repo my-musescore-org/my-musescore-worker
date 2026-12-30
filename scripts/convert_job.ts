@@ -52,6 +52,7 @@ export interface WorkerDeps {
     outDir: string;
     customFontPaths: string[];
     copyrightFooter: string | null;
+    onProgress?: (percent: number, stage: string) => Promise<void>;
   }) => Promise<RenderedArtifacts>;
   uploadPrivateDriveFile: (input: {
     localPath: string;
@@ -59,6 +60,11 @@ export interface WorkerDeps {
     mimeType: string;
     accessToken: string;
   }) => Promise<string>;
+  reportProgress?: (payload: {
+    job_id: string;
+    percent: number;
+    stage: string;
+  }) => Promise<void>;
   reportComplete: (payload: {
     job_id: string;
     success: boolean;
@@ -222,12 +228,20 @@ export async function runConvertJob(
     deps.maskSecret?.(claimed.accessToken);
     console.log("[my-musescore-worker] stage: claimed");
 
+    const emitProgress = async (percent: number, stage: string) => {
+      if (!deps.reportProgress || !claimed) return;
+      await deps
+        .reportProgress({ job_id: claimed.jobId, percent, stage })
+        .catch(() => {});
+    };
+
     const tmpDir = await Deno.makeTempDir({ prefix: "mymusescore_" });
     try {
       const msczPath = `${tmpDir}/input.mscz`;
       const outDir = `${tmpDir}/out`;
       await Deno.mkdir(outDir, { recursive: true, mode: 0o700 });
 
+      await emitProgress(25, "downloading");
       await deps.downloadDriveFile(
         claimed.msczDriveId,
         claimed.accessToken,
@@ -251,9 +265,11 @@ export async function runConvertJob(
         outDir,
         customFontPaths,
         copyrightFooter: footer,
+        onProgress: emitProgress,
       });
       console.log("[my-musescore-worker] stage: rendered");
 
+      await emitProgress(94, "uploading");
       const bundleDriveId = await deps.uploadPrivateDriveFile({
         localPath: rendered.bundlePath,
         name: rendered.bundleName,
@@ -324,8 +340,10 @@ async function defaultRenderScore(input: {
   outDir: string;
   customFontPaths: string[];
   copyrightFooter: string | null;
+  onProgress?: (percent: number, stage: string) => Promise<void>;
 }): Promise<RenderedArtifacts> {
   const mscoreBin = Deno.env.get("MSCORE_BIN") ?? "mscore";
+  await input.onProgress?.(35, "preparing");
 
   if (input.customFontPaths.length > 0) {
     const home = Deno.env.get("HOME") ?? "/tmp";
@@ -370,11 +388,17 @@ async function defaultRenderScore(input: {
   const sposPath = `${input.outDir}/positions.spos`;
   const pdfPath = `${input.outDir}/score.pdf`;
 
+  await input.onProgress?.(45, "exporting_svg");
   await runMscore(svgBase);
+  await input.onProgress?.(60, "exporting_midi");
   await runMscore(midiPath);
+  await input.onProgress?.(70, "exporting_positions");
   await runMscore(mposPath);
   await runMscore(sposPath);
+  await input.onProgress?.(80, "exporting_pdf");
   await runMscore(pdfPath);
+
+  await input.onProgress?.(88, "packaging");
 
   const svgPages: string[] = [];
   const entries: string[] = [];
@@ -487,6 +511,18 @@ if (import.meta.main) {
         const data = (await res.json()) as { id?: string };
         if (!data.id) throw new Error("DRIVE_UPLOAD_MISSING_ID");
         return data.id;
+      },
+      reportProgress: async (payload) => {
+        const res = await fetch(`${proxyOrigin}/api/worker/progress`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-worker-secret": workerSecret,
+          },
+          body: JSON.stringify(payload),
+          signal: AbortSignal.timeout(8000),
+        });
+        if (!res.ok) throw new Error(`REPORT_PROGRESS_${res.status}`);
       },
       reportComplete: async (payload) => {
         const res = await fetch(`${proxyOrigin}/api/worker/complete`, {

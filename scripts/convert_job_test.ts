@@ -162,3 +162,58 @@ Deno.test("sanitizeErrorCode maps SVG_EXPORT_EMPTY", () => {
     "maps SVG_EXPORT_EMPTY",
   );
 });
+
+Deno.test("runConvertJob emits ascending progress stages and survives transient progress failure", async () => {
+  const seen: Array<{ percent: number; stage: string }> = [];
+  let completed = false;
+  const jobId = "33333333-3333-4333-8333-333333333333";
+
+  await runConvertJob(
+    { jobId, githubRunId: "555" },
+    {
+      claimJob: async () => ({
+        jobId,
+        scoreId: "11111111-1111-4111-8111-111111111111",
+        msczDriveId: "DriveMsczId_1234567890",
+        customFontDriveIds: [],
+        copyrightEnabled: false,
+        copyrightOwnerName: null,
+        copyrightYear: null,
+        copyrightLicense: null,
+        accessToken: "tok",
+      }),
+      downloadDriveFile: async () => {},
+      renderScore: async ({ onProgress }) => {
+        await onProgress?.(35, "preparing");
+        await onProgress?.(45, "exporting_svg");
+        await onProgress?.(88, "packaging");
+        return {
+          bundlePath: "/tmp/bundle.json.gz",
+          bundleName: "bundle.json.gz",
+          pdfPath: null,
+          pdfName: "score.pdf",
+        };
+      },
+      uploadPrivateDriveFile: async () => "DriveBundleId_1234567890",
+      reportProgress: async (p) => {
+        seen.push({ percent: p.percent, stage: p.stage });
+        if (p.stage === "exporting_svg") {
+          throw new Error("TRANSIENT_NETWORK_ERR");
+        }
+      },
+      reportComplete: async () => {
+        completed = true;
+      },
+    },
+  );
+
+  assert(completed, "conversion completed despite progress error");
+  assert(
+    seen.map((s) => s.stage).join(",") ===
+      "downloading,preparing,exporting_svg,packaging,uploading",
+    `unexpected stages: ${seen.map((s) => s.stage).join(",")}`,
+  );
+  for (let i = 1; i < seen.length; i++) {
+    assert(seen[i].percent > seen[i - 1].percent, "percentages strictly ascending");
+  }
+});
