@@ -167,10 +167,34 @@ export function stampSvgCopyrightFooter(
   return `${svgXml.slice(0, idx)}${footerNode}\n${svgXml.slice(idx)}`;
 }
 
+export function sortSvgPageNames(names: string[]): string[] {
+  return [...names].sort((a, b) =>
+    a.localeCompare(b, undefined, { numeric: true, sensitivity: "base" })
+  );
+}
+
+export function bytesToBase64(bytes: Uint8Array): string {
+  const chunkSize = 8192;
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const chunk = bytes.subarray(i, i + chunkSize);
+    binary += String.fromCharCode(...chunk);
+  }
+  return btoa(binary);
+}
+
+export async function gzipUtf8(input: string): Promise<Uint8Array> {
+  const stream = new Blob([new TextEncoder().encode(input)])
+    .stream()
+    .pipeThrough(new CompressionStream("gzip"));
+  return new Uint8Array(await new Response(stream).arrayBuffer());
+}
+
 export function sanitizeErrorCode(err: unknown): string {
   const msg = err instanceof Error ? err.message : String(err);
   if (msg.includes("DRIVE_DOWNLOAD")) return "DRIVE_DOWNLOAD_FAILED";
   if (msg.includes("UNSAFE_ZIP")) return "UNSAFE_MSCZ_ARCHIVE";
+  if (msg.includes("SVG_EXPORT_EMPTY")) return "SVG_EXPORT_EMPTY";
   if (msg.includes("MIDI")) return "MIDI_EXPORT_FAILED";
   if (msg.includes("PDF")) return "PDF_EXPORT_FAILED";
   if (msg.includes("timeout")) return "CONVERSION_TIMED_OUT";
@@ -196,6 +220,7 @@ export async function runConvertJob(
       throw new Error("INVALID_ACCESS_TOKEN");
     }
     deps.maskSecret?.(claimed.accessToken);
+    console.log("[my-musescore-worker] stage: claimed");
 
     const tmpDir = await Deno.makeTempDir({ prefix: "mymusescore_" });
     try {
@@ -218,6 +243,7 @@ export async function runConvertJob(
         await deps.downloadDriveFile(font.driveFileId, claimed.accessToken, dest);
         customFontPaths.push(dest);
       }
+      console.log("[my-musescore-worker] stage: downloaded");
 
       const footer = formatCopyrightFooter(claimed);
       const rendered = await deps.renderScore({
@@ -226,6 +252,7 @@ export async function runConvertJob(
         customFontPaths,
         copyrightFooter: footer,
       });
+      console.log("[my-musescore-worker] stage: rendered");
 
       const bundleDriveId = await deps.uploadPrivateDriveFile({
         localPath: rendered.bundlePath,
@@ -249,6 +276,7 @@ export async function runConvertJob(
           throw new Error("INVALID_UPLOADED_PDF_ID");
         }
       }
+      console.log("[my-musescore-worker] stage: uploaded");
 
       reportingComplete = true;
       await deps.reportComplete({
@@ -257,6 +285,7 @@ export async function runConvertJob(
         bundle_drive_id: bundleDriveId,
         ...(pdfDriveId ? { pdf_drive_id: pdfDriveId } : {}),
       });
+      console.log("[my-musescore-worker] stage: completed");
     } finally {
       await Deno.remove(tmpDir, { recursive: true }).catch(() => {});
     }
@@ -352,8 +381,11 @@ async function defaultRenderScore(input: {
   for await (const e of Deno.readDir(input.outDir)) {
     if (e.isFile && /^page.*\.svg$/i.test(e.name)) entries.push(e.name);
   }
-  entries.sort();
-  for (const name of entries) {
+  const sortedEntries = sortSvgPageNames(entries);
+  if (sortedEntries.length === 0) {
+    throw new Error("SVG_EXPORT_EMPTY");
+  }
+  for (const name of sortedEntries) {
     let svg = await Deno.readTextFile(`${input.outDir}/${name}`);
     if (input.copyrightFooter) {
       svg = stampSvgCopyrightFooter(svg, input.copyrightFooter);
@@ -362,23 +394,19 @@ async function defaultRenderScore(input: {
   }
 
   const midiBytes = await Deno.readFile(midiPath);
-  let midiB64 = "";
-  for (const b of midiBytes) midiB64 += String.fromCharCode(b);
-
   const bundlePayload = JSON.stringify({
     version: 1,
     copyrightFooter: input.copyrightFooter,
     pages: svgPages,
-    midiBase64: btoa(midiB64),
+    midiBase64: bytesToBase64(midiBytes),
     mpos: await Deno.readTextFile(mposPath).catch(() => ""),
     spos: await Deno.readTextFile(sposPath).catch(() => ""),
   });
 
-  const cs = new CompressionStream("gzip");
-  const writer = cs.writable.getWriter();
-  await writer.write(new TextEncoder().encode(bundlePayload));
-  await writer.close();
-  const compressed = new Uint8Array(await new Response(cs.readable).arrayBuffer());
+  const compressed = await gzipUtf8(bundlePayload);
+  console.log(
+    `[my-musescore-worker] svg_pages=${svgPages.length} bundle_gzip_bytes=${compressed.byteLength}`,
+  );
   const bundlePath = `${input.outDir}/bundle.json.gz`;
   await Deno.writeFile(bundlePath, compressed);
 

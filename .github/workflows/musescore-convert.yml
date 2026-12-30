@@ -83,6 +83,7 @@ jobs:
           PROXY_HOST="${WORKER_PROXY_URL#https://}"
           PROXY_HOST="${PROXY_HOST%%/*}"
           deno run \
+            --no-prompt \
             --allow-env=JOB_ID,GITHUB_RUN_ID,GITHUB_ACTIONS,WORKER_PROXY_URL,GDRIVE_WORKER_SECRET,MSCORE_BIN,HOME,PATH,USER,LANG,DISPLAY,TMPDIR,XDG_RUNTIME_DIR,LIBGL_ALWAYS_SOFTWARE,QT_XCB_GL_INTEGRATION \
             --allow-net="www.googleapis.com,upload.googleapis.com,${PROXY_HOST}" \
             --allow-read="/tmp,${HOME}/.local/share/fonts,scripts" \
