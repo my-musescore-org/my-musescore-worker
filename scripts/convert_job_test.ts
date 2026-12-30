@@ -1,10 +1,14 @@
 import {
   bytesToBase64,
   escapeXmlText,
+  extractKeySignaturesFromMscx,
+  extractMeasureAccidentalsFromMscx,
   formatCopyrightFooter,
   gzipUtf8,
   injectMscxCopyrightFooter,
   isSafeArchivePath,
+  parsePosXml,
+  rewriteMscxForMicrotonalMidi,
   runConvertJob,
   sanitizeErrorCode,
   sortSvgPageNames,
@@ -216,4 +220,115 @@ Deno.test("runConvertJob emits ascending progress stages and survives transient 
   for (let i = 1; i < seen.length; i++) {
     assert(seen[i].percent > seen[i - 1].percent, "percentages strictly ascending");
   }
+});
+
+Deno.test("parsePosXml divides coordinates by MPOS_SCALE=12 and computes nextDistinctPos", () => {
+  const xml = `
+    <score>
+      <elements>
+        <element id="0" x="1200" y="2400" sx="600" sy="360" page="0"/>
+        <element id="1" x="1800" y="2400" sx="600" sy="360" page="0"/>
+      </elements>
+      <events>
+        <event elid="0" position="0"/>
+        <event elid="0" position="0"/>
+        <event elid="1" position="2000"/>
+      </events>
+    </score>
+  `;
+  const rects = parsePosXml(xml, 4000);
+  assert(rects.length === 3, "3 rects parsed");
+  assert(Math.abs(rects[0].x - 100) < 0.01, "x divided by 12");
+  assert(Math.abs(rects[0].y - 200) < 0.01, "y divided by 12");
+  assert(rects[0].endMs === 2000 && rects[1].endMs === 2000, "simultaneous events share endMs");
+  assert(rects[2].endMs === 4000, "last event spans to durationMs");
+});
+
+Deno.test("rewriteMscxForMicrotonalMidi converts Arabic 0c accidental and tuning tags", () => {
+  const mscx = `
+    <museScore><Score><Staff id="1"><Measure><voice>
+      <Chord><Note><pitch>64</pitch><tpc>18</tpc><Accidental><subtype>accidentalQuarterToneFlatArabic</subtype></Accidental></Note></Chord>
+      <Chord><Note><pitch>62</pitch><tpc>16</tpc><tuning>-44</tuning></Note></Chord>
+    </voice></Measure></Staff></Score></museScore>
+  `;
+  const rewritten = rewriteMscxForMicrotonalMidi(mscx);
+  assert(rewritten !== null, "mscx rewritten");
+  assert(rewritten!.includes("accidentalQuarterToneFlatStein"), "Arabic half-flat mapped to Stein");
+  assert(rewritten!.includes("accidentalBakiyeFlat"), "-44 tuning mapped to BakiyeFlat");
+  assert(!rewritten!.includes("<tuning>-44</tuning>"), "tuning tag stripped");
+});
+
+Deno.test("extractKeySignaturesFromMscx parses MS4 CustDef and KeySym microtones", () => {
+  const mscx = `
+    <museScore><Score><Staff id="1"><Measure>
+      <voice>
+        <Clef><concertClefType>G</concertClefType></Clef>
+        <KeySig>
+          <concertKey>0</concertKey>
+          <CustDef><def degree="2"/><sym>accidentalQuarterToneFlatArabic</sym></CustDef>
+        </KeySig>
+      </voice>
+    </Measure></Staff></Score></museScore>
+  `;
+  const ks = extractKeySignaturesFromMscx(mscx, [
+    { id: 0, pageIndex: 0, x: 0, y: 0, width: 100, height: 100, startMs: 0, endMs: 2000 },
+  ]);
+  assert(ks.length === 1, "1 key sig extracted");
+  assert(ks[0].microtones["4"] === -50, "E (degree 2) mapped to -50 cents");
+  assert(ks[0].microtoneSyms?.["4"] === "accidentalQuarterToneFlatArabic", "sym preserved");
+});
+
+Deno.test("extractMeasureAccidentalsFromMscx captures temporary accidentals and skips grace duration", () => {
+  const mscx = `
+    <museScore><Score><Staff id="1"><Measure>
+      <voice>
+        <TimeSig><sigN>4</sigN><sigD>4</sigD></TimeSig>
+        <Chord><durationType>eighth</durationType><acciaccatura/><Note><pitch>64</pitch><tpc>18</tpc></Note></Chord>
+        <Chord><durationType>quarter</durationType><Note><pitch>64</pitch><tpc>18</tpc></Note></Chord>
+        <Chord><durationType>quarter</durationType><Note><pitch>71</pitch><tpc>19</tpc><Accidental><subtype>accidentalBakiyeFlat</subtype></Accidental></Note></Chord>
+      </voice>
+    </Measure></Staff></Score></museScore>
+  `;
+  const accs = extractMeasureAccidentalsFromMscx(mscx, [
+    { id: 0, pageIndex: 0, x: 0, y: 0, width: 100, height: 100, startMs: 0, endMs: 4000 },
+  ]);
+  assert(accs.length === 1, "1 accidental extracted");
+  assert(accs[0].pitchClass === 11 && accs[0].cents === -44, "B bakiyeFlat at -44c");
+  assert(accs[0].startMs === 1000, "grace note did not shift beat position");
+});
+
+Deno.test("runConvertJob forwards scoreFolderId as parentFolderId for bundle and pdf uploads", async () => {
+  const parents: Record<string, string | null | undefined> = {};
+  const jobId = "44444444-4444-4444-8444-444444444444";
+  await runConvertJob(
+    { jobId, githubRunId: "777" },
+    {
+      claimJob: async () => ({
+        jobId,
+        scoreId: "11111111-1111-4111-8111-111111111111",
+        msczDriveId: "DriveMsczId_1234567890",
+        scoreFolderId: "ScoreFolderId_123456",
+        customFontDriveIds: [],
+        copyrightEnabled: false,
+        copyrightOwnerName: null,
+        copyrightYear: null,
+        copyrightLicense: null,
+        accessToken: "tok",
+      }),
+      downloadDriveFile: async () => {},
+      renderScore: async () => ({
+        bundlePath: "/tmp/bundle.json.gz",
+        bundleName: "bundle.json.gz",
+        pdfPath: "/tmp/score.pdf",
+        pdfName: "score.pdf",
+      }),
+      uploadPrivateDriveFile: async ({ name, parentFolderId }) => {
+        parents[name] = parentFolderId;
+        return name.endsWith(".pdf") ? "DrivePdfId_1234567890" : "DriveBundleId_1234567890";
+      },
+      reportComplete: async () => {},
+    },
+  );
+  assert(parents["bundle.json.gz"] === "ScoreFolderId_123456", "bundle uploaded to score folder");
+  assert(parents["score.pdf"] === "ScoreFolderId_123456", "pdf uploaded to score folder");
 });
